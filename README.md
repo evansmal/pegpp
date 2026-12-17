@@ -1,38 +1,60 @@
 # pegpp
 
-A [parsing expression grammar](https://bford.info/pub/lang/peg.pdf) (PEG) parser
-generator written in C++20. Give it a grammar, as text or as a C++ AST, and it builds a
-parser that turns input into a concrete syntax tree.
+[![Build](https://github.com/evansmal/pegpp/actions/workflows/build.yml/badge.svg)](https://github.com/evansmal/pegpp/actions/workflows/build.yml)
 
-- Every PEG operator: sequence, ordered choice `/`, `?`, `*`, `+`, `&`, `!`, `.`,
-  literals, character classes and grouping.
-- Packrat memoization, so a parse runs in time linear in the input.
-- Parse errors name the line, column and what was expected there.
-- Grammars are checked before use: undefined rules, duplicate rules and left recursion
-  are reported instead of crashing at parse time.
+A PEG parser generator written in C++20.
 
-## Getting started
+pegpp reads a [parsing expression grammar](https://bford.info/pub/lang/peg.pdf) at
+runtime and turns input into a parse tree. There is no code generation step, and the
+library depends on nothing beyond the C++ standard library.
 
-Clone the repository and build:
+```
+# sum.peg
+Sum    <- Number ('+' Number)* !.
+Number <- [0-9]+
+```
+
+```
+$ echo -n '1+23' | parser sum.peg
+(Sum
+  (Number
+    "1"
+  )
+  "+"
+  (Number
+    "2"
+    "3"
+  )
+)
+
+$ echo -n '1+' | parser sum.peg
+-:line 1, column 3: expected [0-9] but found end of input
+```
+
+## Why pegpp
+
+- **Grammars are data.** Load a `.peg` file at runtime, or build a grammar in C++.
+- **Errors you can act on.** A failed parse reports the line, the column and what was
+  expected there.
+- **Linear time.** Packrat memoization keeps backtracking from going exponential.
+- **Checked before you parse.** Undefined rules, duplicate rules and left recursion are
+  reported up front, not as a crash halfway through an input.
+- **Self-hosting.** [PEG's own grammar](examples/peg.peg), written in PEG, parses
+  itself.
+
+## Quick start
 
 ```sh
 git clone git@github.com:evansmal/pegpp.git
 cd pegpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j12
+ctest --test-dir build/tests
 ```
 
 This builds the `pegpp` library, the `parser` command and the tests. Building the tests
 fetches [Catch2](https://github.com/catchorg/Catch2/); pass `-DBUILD_TESTING=OFF` to
 skip them.
-
-Run the tests:
-
-```sh
-ctest --test-dir build/tests
-```
-
-## Command line
 
 ```sh
 build/parser examples/arithmetic.peg examples/arithmetic.txt
@@ -43,14 +65,22 @@ build/parser examples/json.peg --print-grammar
 `parser GRAMMAR [INPUT] [--start RULE] [--print-grammar]` parses INPUT (standard input
 when it is missing or `-`) from the first rule of GRAMMAR, or from `--start RULE`, and
 prints the parse tree. It exits with 0 when the whole input matches, 1 when it does not,
-and 2 for any other error, such as an invalid grammar:
+and 2 for any other error, such as an invalid grammar.
 
-```
-$ printf '(1 + 2) *' | build/parser examples/arithmetic.peg
--:line 1, column 10: expected [ \t\n], [0-9] or '(' but found end of input
+## Use it in your project
+
+Add pegpp with CMake's `FetchContent` and link the `pegpp` target:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(pegpp GIT_REPOSITORY https://github.com/evansmal/pegpp.git GIT_TAG main)
+FetchContent_MakeAvailable(pegpp)
+
+target_link_libraries(your_target PRIVATE pegpp)
 ```
 
-## Library
+`add_subdirectory(path/to/pegpp)` works too. As a subproject pegpp builds only the
+library; set `PEGPP_BUILD_TOOLS=ON` to build the `parser` command as well.
 
 ```cpp
 #include "generator.hpp"
@@ -64,7 +94,7 @@ const Collection parser = Generate(ParseGrammar(R"(
 const Result result = parser.Parse("Sum", "1+23");
 if (const auto *success = std::get_if<Success>(&result))
 {
-    Dump(success->node[0]); // Prints the tree: (Sum (Number "1") "+" (Number "2" "3"))
+    Dump(success->node[0]); // Prints the tree shown at the top of this page
 }
 else
 {
@@ -104,10 +134,26 @@ The syntax is Ford's original PEG notation:
 | `# ...`             | Comment to the end of the line                        |
 
 Literals and classes accept the escapes `\n \r \t \' \" \[ \] \\ \-` and octal escapes
-from `\0` to `\377`. `examples/peg.peg` is the grammar of this syntax, written in itself.
+from `\0` to `\377`.
 
-PEG has no left recursion: write `Sum <- Sum '+' Number / Number` as
-`Sum <- Number ('+' Number)*`.
+## Examples
+
+| Grammar | What it shows |
+| ------- | ------------- |
+| [`examples/arithmetic.peg`](examples/arithmetic.peg) | Operator precedence, parentheses and whitespace |
+| [`examples/json.peg`](examples/json.peg) | A complete JSON grammar, with [a sample input](examples/sample.json) |
+| [`examples/peg.peg`](examples/peg.peg) | The grammar of PEG grammars; `parser examples/peg.peg examples/peg.peg` parses it with itself |
+
+## Status and limitations
+
+The full PEG notation is supported and covered by tests. Current limitations:
+
+- **No left recursion.** A rule such as `Sum <- Sum '+' Number / Number` is rejected
+  with an error. Write it as repetition instead: `Sum <- Number ('+' Number)*`.
+- **No semantic actions.** Parsing always produces a parse tree; walk the tree to build
+  your own values.
+- **Recursive descent.** Very deeply nested input, such as many thousands of nested
+  parentheses, can overflow the stack.
 
 ## References
 
