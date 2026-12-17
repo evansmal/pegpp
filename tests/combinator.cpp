@@ -308,3 +308,107 @@ TEST_CASE("Definition parser", "[Definition]")
         }
     }
 }
+
+TEST_CASE("Terminals do not read past the end of the input", "[Literal][Range][Dot]")
+{
+    REQUIRE_NOTHROW(UnwrapFailure(Literal("abc")("ab")));
+    REQUIRE_NOTHROW(UnwrapFailure(Range("a", "z")("")));
+    REQUIRE_NOTHROW(UnwrapFailure(Dot()("")));
+    REQUIRE(UnwrapSuccess(Literal("")("x")).remainder == "x");
+}
+
+TEST_CASE("Ranges compare characters as unsigned bytes", "[Range]")
+{
+    REQUIRE(UnwrapSuccess(Range("a", "\377")("\303\251")).remainder == "\251");
+    REQUIRE_NOTHROW(UnwrapFailure(Range("a", "\377")("A")));
+    REQUIRE_THROWS(Range("ab", "c"));
+}
+
+TEST_CASE("Classes match one character from a set", "[Class]")
+{
+    const auto parser = Class({{'a', 'f'}, {'_', '_'}, {'0', '9'}});
+    REQUIRE(UnwrapTerminal(UnwrapSuccess(parser("c!")).node[0]).value == "c");
+    REQUIRE(UnwrapTerminal(UnwrapSuccess(parser("_")).node[0]).value == "_");
+    REQUIRE(UnwrapTerminal(UnwrapSuccess(parser("7")).node[0]).value == "7");
+    REQUIRE(UnwrapFailure(parser("g")).expected == std::vector<std::string>{"[a-f_0-9]"});
+    REQUIRE_NOTHROW(UnwrapFailure(Class({})("a")));
+}
+
+TEST_CASE("An empty sequence matches the empty string", "[Sequence]")
+{
+    const auto res = UnwrapSuccess(Sequence({})("abc"));
+    REQUIRE(res.node.empty());
+    REQUIRE(res.remainder == "abc");
+}
+
+TEST_CASE("Repetition of a parser that matches nothing terminates", "[ZeroOrMore][OneOrMore]")
+{
+    REQUIRE(UnwrapSuccess(ZeroOrMore(Optional(Literal("a")))("aab")).remainder == "b");
+    REQUIRE(UnwrapSuccess(OneOrMore(ZeroOrMore(Literal("a")))("b")).remainder == "b");
+    REQUIRE(UnwrapSuccess(ZeroOrMore(Not(Literal("a")))("b")).remainder == "b");
+}
+
+TEST_CASE("Predicates look ahead without consuming", "[And][Not]")
+{
+    REQUIRE_NOTHROW(UnwrapFailure(And(Literal("1"))("0")));
+    REQUIRE_NOTHROW(UnwrapFailure(Not(Literal("1"))("1")));
+    const auto keyword = Sequence({Literal("if"), Not(Range("a", "z"))});
+    REQUIRE(UnwrapSuccess(keyword("if(")).remainder == "(");
+    REQUIRE_NOTHROW(UnwrapFailure(keyword("iffy")));
+}
+
+TEST_CASE("Failures report the furthest position and what was expected", "[Failure]")
+{
+    SECTION("Single terminal")
+    {
+        const auto failure = UnwrapFailure(Literal("abc")("abd"));
+        REQUIRE(failure.position == 0);
+        REQUIRE(failure.line == 1);
+        REQUIRE(failure.column == 1);
+        REQUIRE(failure.expected == std::vector<std::string>{"'abc'"});
+        REQUIRE(failure.message == "line 1, column 1: expected 'abc' but found \"a\"");
+    }
+    SECTION("Furthest failure across alternatives and lines")
+    {
+        const auto parser = Alternative({
+            Sequence({Literal("a\n"), Literal("b"), Literal("c")}),
+            Sequence({Literal("a\n"), Literal("b"), Range("0", "9")}),
+            Literal("x"),
+        });
+        const auto failure = UnwrapFailure(parser("a\nb?"));
+        REQUIRE(failure.position == 3);
+        REQUIRE(failure.line == 2);
+        REQUIRE(failure.column == 2);
+        REQUIRE(failure.expected == std::vector<std::string>{"'c'", "[0-9]"});
+        REQUIRE(failure.message ==
+                "line 2, column 2: expected 'c' or [0-9] but found \"?\"");
+    }
+    SECTION("End of input")
+    {
+        const auto failure = UnwrapFailure(Sequence({Literal("a"), Dot()})("a"));
+        REQUIRE(failure.message ==
+                "line 1, column 2: expected any character but found end of input");
+    }
+    SECTION("Failures inside predicates are not reported")
+    {
+        const auto parser = Sequence({Not(Literal("ab")), Literal("a"), Literal("c")});
+        const auto failure = UnwrapFailure(parser("ax"));
+        REQUIRE(failure.expected == std::vector<std::string>{"'c'"});
+        REQUIRE(failure.position == 1);
+    }
+}
+
+TEST_CASE("Definitions memoize, so backtracking grammars stay fast", "[Definition]")
+{
+    // A <- 'a' A 'x' / 'a' A 'y' / 'a' takes 2^n steps on n a's without memoization.
+    Parser a;
+    const Parser reference(
+        [&a](Context &context, std::size_t position) { return a.Run(context, position); });
+    a = Definition(Alternative({Sequence({Literal("a"), reference, Literal("x")}),
+                                Sequence({Literal("a"), reference, Literal("y")}),
+                                Literal("a")}),
+                   "A");
+    const std::string input(60, 'a');
+    const auto res = UnwrapSuccess(a(input));
+    REQUIRE(res.remainder == std::string(59, 'a'));
+}

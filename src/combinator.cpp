@@ -1,224 +1,309 @@
-
 #include "combinator.hpp"
 
+#include <atomic>
 #include <stdexcept>
 
 namespace combinator
 {
 
+auto EscapeChar(char c) -> std::string
+{
+    switch (c)
+    {
+    case '\n':
+        return "\\n";
+    case '\r':
+        return "\\r";
+    case '\t':
+        return "\\t";
+    case '\\':
+        return "\\\\";
+    default:
+        break;
+    }
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20 || byte == 0x7f)
+    {
+        std::string octal = "\\";
+        octal += static_cast<char>('0' + ((byte >> 6) & 7));
+        octal += static_cast<char>('0' + ((byte >> 3) & 7));
+        octal += static_cast<char>('0' + (byte & 7));
+        return octal;
+    }
+    return std::string(1, c);
+}
+
+namespace
+{
+
+auto DescribeLiteral(const std::string &value) -> std::string
+{
+    std::string result = "'";
+    for (const char c : value)
+    {
+        result += c == '\'' ? "\\'" : EscapeChar(c);
+    }
+    return result + "'";
+}
+
+auto DescribeClassChar(char c) -> std::string
+{
+    switch (c)
+    {
+    case ']':
+        return "\\]";
+    case '[':
+        return "\\[";
+    case '-':
+        return "\\-";
+    default:
+        return EscapeChar(c);
+    }
+}
+
+void Append(std::vector<Node> &into, std::vector<Node> &&from)
+{
+    if (into.empty())
+    {
+        into = std::move(from);
+        return;
+    }
+    for (auto &node : from)
+    {
+        into.push_back(std::move(node));
+    }
+}
+
+} // namespace
+
 auto Literal(const std::string &value) -> Parser
 {
-    return [value](const std::string &input)
-    {
-        for (unsigned int i = 0; i < value.size(); i++)
+    const std::string description = DescribeLiteral(value);
+    return Parser(
+        [value, description](Context &context,
+                             std::size_t position) -> std::optional<Match>
         {
-            if (value[i] != input[i])
+            if (context.input.substr(position).starts_with(value))
             {
-                return Result{Failure{"Literal"}};
+                return Match{{Terminal{value}}, position + value.size()};
             }
-        }
-        Terminal terminal{std::string(value)};
-        std::string remainder{input.begin() + static_cast<int>(value.size()),
-                              input.end()};
-        return Result{Success{{terminal}, remainder}};
-    };
+            context.Expect(position, description);
+            return std::nullopt;
+        });
 }
 
 auto Range(const std::string &start, const std::string &end) -> Parser
 {
     if (start.size() != 1 || end.size() != 1)
     {
-        throw std::runtime_error("Expected range bounds to be length=1");
+        throw std::invalid_argument("Expected range bounds to be length=1");
     }
-    return [start, end](const std::string &input)
+    return Class({{start[0], end[0]}});
+}
+
+auto Class(const std::vector<std::pair<char, char>> &ranges) -> Parser
+{
+    std::string description = "[";
+    for (const auto &[low, high] : ranges)
     {
-        char c = input[0];
-        if (c >= start[0] && c <= end[0])
+        description += DescribeClassChar(low);
+        if (low != high)
         {
-            Terminal terminal{{input.begin(), input.begin() + 1}};
-            std::string remainder{input.begin() + 1, input.end()};
-            return Result{Success{{terminal}, remainder}};
+            description += "-" + DescribeClassChar(high);
         }
-        return Result{Failure{"Range"}};
-    };
+    }
+    description += "]";
+    return Parser(
+        [ranges, description](Context &context,
+                              std::size_t position) -> std::optional<Match>
+        {
+            if (position < context.input.size())
+            {
+                const char c = context.input[position];
+                const auto byte = static_cast<unsigned char>(c);
+                for (const auto &[low, high] : ranges)
+                {
+                    if (byte >= static_cast<unsigned char>(low) &&
+                        byte <= static_cast<unsigned char>(high))
+                    {
+                        return Match{{Terminal{std::string(1, c)}}, position + 1};
+                    }
+                }
+            }
+            context.Expect(position, description);
+            return std::nullopt;
+        });
 }
 
 auto Sequence(const std::vector<Parser> &parsers) -> Parser
 {
-    if (parsers.empty())
-    {
-        throw std::runtime_error("Expected sequence to contain at least one parser");
-    }
-    return [parsers](const std::string &input)
-    {
-        std::vector<Node> nodes;
-        std::string source = input;
-        for (const auto &parser : parsers)
+    return Parser(
+        [parsers](Context &context, std::size_t position) -> std::optional<Match>
         {
-            const Result result = parser(source);
-            if (std::holds_alternative<Failure>(result))
+            Match result{{}, position};
+            for (const auto &parser : parsers)
             {
-                return Result{Failure{"Sequence"}};
+                auto match = parser.Run(context, result.end);
+                if (!match)
+                {
+                    return std::nullopt;
+                }
+                Append(result.nodes, std::move(match->nodes));
+                result.end = match->end;
             }
-
-            const auto &success = std::get<Success>(result);
-            for (const auto &node : success.node)
-            {
-                nodes.push_back(node);
-            }
-            source = success.remainder;
-        }
-        return Result{Success{nodes, source}};
-    };
+            return result;
+        });
 }
 
 auto Alternative(const std::vector<Parser> &parsers) -> Parser
 {
     if (parsers.empty())
     {
-        throw std::runtime_error("Expected alternative to contain at least one parser");
+        throw std::invalid_argument("Expected alternative to contain at least one parser");
     }
-    return [parsers](const std::string &input)
-    {
-        for (const auto &parser : parsers)
+    return Parser(
+        [parsers](Context &context, std::size_t position) -> std::optional<Match>
         {
-            const Result result = parser(input);
-            if (std::holds_alternative<Success>(result))
+            for (const auto &parser : parsers)
             {
-                const auto &success = std::get<Success>(result);
-                return Result{success};
+                auto match = parser.Run(context, position);
+                if (match)
+                {
+                    return match;
+                }
             }
-        }
-        return Result{Failure{"Alternative"}};
-    };
+            return std::nullopt;
+        });
 }
 
 auto Optional(const Parser &parser) -> Parser
 {
-    return [parser](const std::string &input)
-    {
-        const Result result = parser(input);
-        if (std::holds_alternative<Success>(result))
+    return Parser(
+        [parser](Context &context, std::size_t position) -> std::optional<Match>
         {
-            const auto &success = std::get<Success>(result);
-            return Result{success};
-        }
-        Success success{{}, input};
-        return Result{success};
-    };
+            auto match = parser.Run(context, position);
+            if (match)
+            {
+                return match;
+            }
+            return Match{{}, position};
+        });
 }
+
+namespace
+{
+
+// Applies `parser` repeatedly from `result.end`, appending to `result`, until it fails
+// or stops consuming input (which would otherwise loop forever).
+void Repeat(const Parser &parser, Context &context, Match &result)
+{
+    while (true)
+    {
+        auto match = parser.Run(context, result.end);
+        if (!match || match->end == result.end)
+        {
+            return;
+        }
+        Append(result.nodes, std::move(match->nodes));
+        result.end = match->end;
+    }
+}
+
+} // namespace
 
 auto OneOrMore(const Parser &parser) -> Parser
 {
-    return [parser](const std::string &input)
-    {
-        const Result result = parser(input);
-        if (std::holds_alternative<Failure>(result))
+    return Parser(
+        [parser](Context &context, std::size_t position) -> std::optional<Match>
         {
-            return Result{Failure{"Sequence"}};
-        }
-
-        const auto &success = std::get<Success>(result);
-
-        std::vector<Node> nodes{success.node};
-        std::string source = success.remainder;
-
-        while (true)
-        {
-            const Result result = parser(source);
-            if (std::holds_alternative<Failure>(result))
+            auto first = parser.Run(context, position);
+            if (!first)
             {
-                return Result{Success{nodes, source}};
+                return std::nullopt;
             }
-
-            const auto &success = std::get<Success>(result);
-            for (const auto &node : success.node)
-            {
-                nodes.push_back(node);
-            }
-            source = success.remainder;
-        }
-    };
+            Repeat(parser, context, *first);
+            return first;
+        });
 }
 
 auto ZeroOrMore(const Parser &parser) -> Parser
 {
-    return [parser](const std::string &input)
-    {
-        std::vector<Node> nodes;
-        std::string source = input;
-
-        while (true)
+    return Parser(
+        [parser](Context &context, std::size_t position) -> std::optional<Match>
         {
-            const Result result = parser(source);
-            if (std::holds_alternative<Failure>(result))
-            {
-                return Result{Success{nodes, source}};
-            }
-
-            const auto &success = std::get<Success>(result);
-            for (const auto &node : success.node)
-            {
-                nodes.push_back(node);
-            }
-            source = success.remainder;
-        }
-    };
+            Match result{{}, position};
+            Repeat(parser, context, result);
+            return result;
+        });
 }
 
 auto And(const Parser &parser) -> Parser
 {
-    return [parser](const std::string &input)
-    {
-        Result result = parser(input);
-        if (std::holds_alternative<Success>(result))
+    return Parser(
+        [parser](Context &context, std::size_t position) -> std::optional<Match>
         {
-            return Result{Success{{}, input}};
-        }
-        return result;
-    };
+            ++context.predicate_depth;
+            const bool matched = parser.Run(context, position).has_value();
+            --context.predicate_depth;
+            if (matched)
+            {
+                return Match{{}, position};
+            }
+            return std::nullopt;
+        });
 }
 
 auto Not(const Parser &parser) -> Parser
 {
-    return [parser](const std::string &input)
-    {
-        Result result = parser(input);
-        if (std::holds_alternative<Success>(result))
+    return Parser(
+        [parser](Context &context, std::size_t position) -> std::optional<Match>
         {
-            return Result{Failure{"Not"}};
-        }
-        return Result{Success{{}, input}};
-    };
+            ++context.predicate_depth;
+            const bool matched = parser.Run(context, position).has_value();
+            --context.predicate_depth;
+            if (matched)
+            {
+                return std::nullopt;
+            }
+            return Match{{}, position};
+        });
 }
 
 auto Dot() -> Parser
 {
-    return [](const std::string &input)
-    {
-        if (input.empty())
+    return Parser(
+        [](Context &context, std::size_t position) -> std::optional<Match>
         {
-            return Result{Failure{{"Dot"}}};
-        }
-        std::string rest{input.begin() + 1, input.end()};
-        Terminal terminal{std::string(input.begin(), input.begin() + 1)};
-        return Result{Success{{terminal}, rest}};
-    };
+            if (position < context.input.size())
+            {
+                return Match{{Terminal{std::string(1, context.input[position])}},
+                             position + 1};
+            }
+            context.Expect(position, "any character");
+            return std::nullopt;
+        });
 }
 
 auto Definition(const Parser &parser, const std::string &type) -> Parser
 {
-    return [parser, type](const std::string &input)
-    {
-        Result result = parser(input);
-        if (std::holds_alternative<Success>(result))
+    static std::atomic<std::size_t> next_id{0};
+    const std::size_t id = next_id++;
+    return Parser(
+        [parser, type, id](Context &context, std::size_t position) -> std::optional<Match>
         {
-            const auto &success = std::get<Success>(result);
-            NonTerminal node{type, success.node};
-            return Result{Success{{node}, success.remainder}};
-        }
-        return result;
-    };
+            const auto key = std::make_pair(id, position);
+            if (const auto found = context.memo.find(key); found != context.memo.end())
+            {
+                return found->second;
+            }
+            auto match = parser.Run(context, position);
+            if (match)
+            {
+                match = Match{{NonTerminal{type, std::move(match->nodes)}}, match->end};
+            }
+            context.memo.emplace(key, match);
+            return match;
+        });
 }
 
 } // namespace combinator

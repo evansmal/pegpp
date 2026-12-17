@@ -3,38 +3,47 @@
 #include "ast.hpp"
 #include "parser.hpp"
 
-struct Collection
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// A set of named parsers that may refer to each other. Copies share their rules.
+class Collection
 {
-
   public:
-    void Add(const std::string &name, const Parser &parser)
-    {
-        if (storage.contains(name))
-        {
-            throw std::runtime_error("Tried to add parser " + name +
-                                     " to collection but it already exists");
-        }
-        storage[name] = parser;
-    }
+    // Adds a rule. Throws ast::GrammarError if the name is already taken.
+    void Add(const std::string &name, const Parser &parser);
 
-    [[nodiscard]] auto Get(const std::string &name) const -> Parser
-    {
-        if (storage.contains(name))
-        {
-            return storage.at(name);
-        }
-        throw std::runtime_error("Tried to retrieve parser " + name +
-                                 " from collection but it doens't exist");
-    }
+    // Returns the named rule. The returned parser keeps the collection's rules alive.
+    // Throws std::out_of_range if there is no such rule.
+    [[nodiscard]] auto Get(const std::string &name) const -> Parser;
 
-    [[nodiscard]] auto Parse(const std::string &name, const std::string &source) const
-        -> Result
-    {
-        return Get(name)(source);
-    }
+    [[nodiscard]] auto Parse(const std::string &name, std::string_view source) const
+        -> Result;
+
+    [[nodiscard]] auto Contains(const std::string &name) const -> bool;
+
+    // Rule names in the order they were added.
+    [[nodiscard]] auto Names() const -> std::vector<std::string>;
 
   private:
-    std::map<std::string, Parser> storage;
+    struct Storage
+    {
+        // std::map never moves its elements, so parsers may point at each other.
+        std::map<std::string, Parser> rules;
+        std::vector<std::string> order;
+    };
+    std::shared_ptr<Storage> storage = std::make_shared<Storage>();
+
+    friend auto Generate(const ast::Grammar &grammar) -> Collection;
 };
 
+// Builds a parser for every rule of `grammar`. Each rule produces a NonTerminal named
+// after it. Throws ast::GrammarError for duplicate or undefined rules and for left
+// recursion, which a PEG parser cannot handle.
 auto Generate(const ast::Grammar &grammar) -> Collection;
+
+// Checks `grammar` as Generate does, without building parsers.
+void Validate(const ast::Grammar &grammar);

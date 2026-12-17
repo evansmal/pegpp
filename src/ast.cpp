@@ -1,5 +1,6 @@
-
 #include "ast.hpp"
+
+#include "combinator.hpp"
 
 #include <sstream>
 #include <variant>
@@ -7,127 +8,227 @@
 namespace ast
 {
 
-auto ToString(const Literal &literal) -> std::string { return "'" + literal.value + "'"; }
+namespace
+{
+
+template <typename> inline constexpr bool AlwaysFalse = false;
+
+// Binding strength of each form in PEG syntax, loosest first.
+enum class Precedence
+{
+    Alternative,
+    Sequence,
+    Prefix,
+    Suffix,
+    Primary,
+};
+
+auto EscapeLiteral(const std::string &value) -> std::string
+{
+    std::string result = "'";
+    for (const char c : value)
+    {
+        result += c == '\'' ? "\\'" : combinator::EscapeChar(c);
+    }
+    return result + "'";
+}
+
+auto EscapeClassChar(const std::string &value) -> std::string
+{
+    if (value.size() != 1)
+    {
+        throw GrammarError("Expected a single character in a class but found '" + value +
+                           "'");
+    }
+    switch (value[0])
+    {
+    case ']':
+        return "\\]";
+    case '[':
+        return "\\[";
+    case '-':
+        return "\\-";
+    default:
+        return combinator::EscapeChar(value[0]);
+    }
+}
 
 auto ToString(const Range &range) -> std::string
 {
-    return "[" + range.start + "-" + range.end + "]";
+    return EscapeClassChar(range.start) + "-" + EscapeClassChar(range.end);
 }
 
 auto ToString(const Class &cls) -> std::string
 {
-    std::stringstream result;
-    if (!cls.ranges.empty())
+    std::string result = "[";
+    for (const auto &range : cls.ranges)
     {
-        result << ToString(cls.ranges[0]);
-        for (unsigned int i = 1; i < cls.ranges.size(); i++)
-        {
-            result << " / " << ToString(cls.ranges[i]);
-        }
-        if (!cls.literals.empty())
-        {
-            result << " / ";
-        }
+        result += ToString(range);
     }
-    if (!cls.literals.empty())
+    for (const auto &literal : cls.literals)
     {
-        result << ToString(cls.literals[0]);
-        for (unsigned int i = 1; i < cls.literals.size(); i++)
-        {
-            result << " / " << ToString(cls.literals[i]);
-        }
+        result += EscapeClassChar(literal.value);
     }
-    return result.str();
+    return result + "]";
 }
 
-auto ToString(const Expression &expression) -> std::string
+auto Print(const Expression &expression, Precedence context) -> std::string;
+
+// A sequence or choice of exactly one element prints as that element.
+auto SoleChild(const Expression &expression) -> const Expression *
 {
-    std::stringstream result;
-    std::visit(
-        [&](auto &&expression)
+    if (const auto *sequence = std::get_if<Box<Sequence>>(&expression))
+    {
+        return (*sequence)->children.size() == 1 ? &(*sequence)->children[0] : nullptr;
+    }
+    if (const auto *alternative = std::get_if<Box<Alternative>>(&expression))
+    {
+        return (*alternative)->children.size() == 1 ? &(*alternative)->children[0]
+                                                    : nullptr;
+    }
+    return nullptr;
+}
+
+auto PrecedenceOf(const Expression &expression) -> Precedence
+{
+    return std::visit(
+        [](const auto &node)
         {
-            using T = std::decay_t<decltype(expression)>;
-            if constexpr (std::is_same_v<T, Box<ast::Sequence>>)
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Box<Alternative>>)
             {
-                if (expression->children.empty())
-                {
-                    return;
-                }
-                for (const auto &child : expression->children)
-                {
-                    result << ToString(child) << " ";
-                }
+                return Precedence::Alternative;
             }
-            else if constexpr (std::is_same_v<T, Box<ast::Optional>>)
+            else if constexpr (std::is_same_v<T, Box<Sequence>>)
             {
-                result << "(" << ToString(expression->child) << ")?";
+                return Precedence::Sequence;
             }
-            else if constexpr (std::is_same_v<T, Box<ast::ZeroOrMore>>)
+            else if constexpr (std::is_same_v<T, Box<And>> || std::is_same_v<T, Box<Not>>)
             {
-                result << "(" << ToString(expression->child) << ")*";
+                return Precedence::Prefix;
             }
-            else if constexpr (std::is_same_v<T, Box<ast::OneOrMore>>)
+            else if constexpr (std::is_same_v<T, Box<Optional>> ||
+                               std::is_same_v<T, Box<ZeroOrMore>> ||
+                               std::is_same_v<T, Box<OneOrMore>>)
             {
-                result << "" << ToString(expression->child) << "+";
-            }
-            else if constexpr (std::is_same_v<T, Box<ast::And>>)
-            {
-                result << "&" << ToString(expression->child);
-            }
-            else if constexpr (std::is_same_v<T, Box<ast::Not>>)
-            {
-                result << "!" << ToString(expression->child);
-            }
-            else if constexpr (std::is_same_v<T, Box<ast::Alternative>>)
-            {
-                if (expression->children.empty())
-                {
-                    return;
-                }
-                result << ToString(expression->children[0]);
-                for (unsigned int i = 1; i < expression->children.size(); i++)
-                {
-                    result << " / " << ToString(expression->children[i]);
-                }
-            }
-            else if constexpr (std::is_same_v<T, ast::Dot>)
-            {
-                result << ".";
-            }
-            else if constexpr (std::is_same_v<T, ast::Identifier>)
-            {
-                result << expression.value;
-            }
-            else if constexpr (std::is_same_v<T, ast::Class> ||
-                               std::is_same_v<T, ast::Literal> ||
-                               std::is_same_v<T, ast::Range>)
-            {
-                result << ToString(expression);
+                return Precedence::Suffix;
             }
             else
             {
-                result << "UNKNOWN";
+                return Precedence::Primary;
             }
         },
         expression);
-    return result.str();
+}
+
+auto Join(const std::vector<Expression> &children,
+          const std::string &separator,
+          Precedence context) -> std::string
+{
+    std::string result;
+    for (std::size_t i = 0; i < children.size(); ++i)
+    {
+        if (i > 0)
+        {
+            result += separator;
+        }
+        result += Print(children[i], context);
+    }
+    return result;
+}
+
+// Prints `expression` so that it parses back as one unit where `context` is expected.
+auto Print(const Expression &expression, Precedence context) -> std::string
+{
+    if (const auto *child = SoleChild(expression))
+    {
+        return Print(*child, context);
+    }
+    const std::string text = std::visit(
+        [](const auto &node) -> std::string
+        {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, Box<Alternative>>)
+            {
+                return Join(node->children, " / ", Precedence::Sequence);
+            }
+            else if constexpr (std::is_same_v<T, Box<Sequence>>)
+            {
+                return Join(node->children, " ", Precedence::Prefix);
+            }
+            else if constexpr (std::is_same_v<T, Box<And>>)
+            {
+                return "&" + Print(node->child, Precedence::Suffix);
+            }
+            else if constexpr (std::is_same_v<T, Box<Not>>)
+            {
+                return "!" + Print(node->child, Precedence::Suffix);
+            }
+            else if constexpr (std::is_same_v<T, Box<Optional>>)
+            {
+                return Print(node->child, Precedence::Primary) + "?";
+            }
+            else if constexpr (std::is_same_v<T, Box<ZeroOrMore>>)
+            {
+                return Print(node->child, Precedence::Primary) + "*";
+            }
+            else if constexpr (std::is_same_v<T, Box<OneOrMore>>)
+            {
+                return Print(node->child, Precedence::Primary) + "+";
+            }
+            else if constexpr (std::is_same_v<T, Class>)
+            {
+                return ToString(node);
+            }
+            else if constexpr (std::is_same_v<T, Range>)
+            {
+                return "[" + ToString(node) + "]";
+            }
+            else if constexpr (std::is_same_v<T, Literal>)
+            {
+                return EscapeLiteral(node.value);
+            }
+            else if constexpr (std::is_same_v<T, Dot>)
+            {
+                return ".";
+            }
+            else if constexpr (std::is_same_v<T, Identifier>)
+            {
+                return node.value;
+            }
+            else
+            {
+                static_assert(AlwaysFalse<T>, "Did not visit all possible cases");
+            }
+        },
+        expression);
+    if (PrecedenceOf(expression) < context)
+    {
+        return "(" + text + ")";
+    }
+    return text;
+}
+
+} // namespace
+
+auto ToString(const Expression &expression) -> std::string
+{
+    return Print(expression, Precedence::Alternative);
 }
 
 auto ToString(const Definition &definition) -> std::string
 {
-    std::stringstream result;
-    result << definition.identifier.value << " <- " << ToString(definition.expression);
-    return result.str();
+    return definition.identifier.value + " <- " + ToString(definition.expression);
 }
 
 auto ToString(const Grammar &grammar) -> std::string
 {
-    std::stringstream result;
+    std::string result;
     for (const auto &definition : grammar.definitions)
     {
-        result << ToString(definition) << "\n";
+        result += ToString(definition) + "\n";
     }
-    return result.str();
+    return result;
 }
 
 } // namespace ast

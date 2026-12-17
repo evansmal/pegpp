@@ -1,0 +1,9 @@
+# Integer arithmetic with the usual precedence and parentheses.
+Expression <- _ Sum !.
+Sum        <- Product (AddOp Product)*
+Product    <- Value (MulOp Value)*
+Value      <- Number / '(' _ Sum ')' _
+Number     <- [0-9]+ _
+AddOp      <- [+\-] _
+MulOp      <- [*/] _
+_          <- [ \t\n]*

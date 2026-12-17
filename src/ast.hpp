@@ -4,12 +4,23 @@
 
 #include <concepts>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace ast
 {
+
+// Thrown for a grammar that cannot be turned into a parser: a syntax error in grammar
+// text, a duplicate or undefined rule, or left recursion.
+class GrammarError : public std::runtime_error
+{
+  public:
+    using std::runtime_error::runtime_error;
+};
 
 using Expression = std::variant<Box<struct Sequence>,
                                 Box<struct Alternative>,
@@ -24,6 +35,13 @@ using Expression = std::variant<Box<struct Sequence>,
                                 struct Literal,
                                 struct Identifier>;
 
+// True unless the arguments are a single `Self`, so that a variadic constructor never
+// takes over copying.
+template <typename Self, typename... Args>
+concept NotCopyOf =
+    sizeof...(Args) != 1 || (!std::same_as<std::remove_cvref_t<Args>, Self> && ...);
+
+// A reference to another rule.
 struct Identifier
 {
     Identifier(std::string value) : value{std::move(value)} {}
@@ -36,6 +54,7 @@ struct Literal
     std::string value;
 };
 
+// A character range; start and end are each one character.
 struct Range
 {
     Range(std::string start, std::string end)
@@ -46,6 +65,8 @@ struct Range
     std::string end;
 };
 
+// A character class: matches one character in any of the ranges or literals. Each
+// literal is one character.
 struct Class
 {
     Class(std::vector<Range> ranges, std::vector<Literal> literals)
@@ -94,7 +115,12 @@ struct Not
 struct Alternative
 {
     template <typename... Children>
-    Alternative(Children &&...children) : children{children...}
+        requires NotCopyOf<Alternative, Children...>
+    Alternative(Children &&...children)
+        : children{Expression(std::forward<Children>(children))...}
+    {
+    }
+    explicit Alternative(std::vector<Expression> children) : children{std::move(children)}
     {
     }
     std::vector<Expression> children;
@@ -103,9 +129,12 @@ struct Alternative
 struct Sequence
 {
     template <typename... Children>
-    Sequence(Children &&...children) : children{children...}
+        requires NotCopyOf<Sequence, Children...>
+    Sequence(Children &&...children)
+        : children{Expression(std::forward<Children>(children))...}
     {
     }
+    explicit Sequence(std::vector<Expression> children) : children{std::move(children)} {}
     std::vector<Expression> children;
 };
 
@@ -119,15 +148,26 @@ struct Definition
     Expression expression;
 };
 
+// A list of rules. The first one is the start rule by convention.
 struct Grammar
 {
     template <typename... Definitions>
-    Grammar(Definitions &&...definitions) : definitions{definitions...}
+        requires NotCopyOf<Grammar, Definitions...> &&
+                 (std::constructible_from<Definition, Definitions> && ...)
+    Grammar(Definitions &&...definitions)
+        : definitions{Definition(std::forward<Definitions>(definitions))...}
+    {
+    }
+    explicit Grammar(std::vector<Definition> definitions)
+        : definitions{std::move(definitions)}
     {
     }
     std::vector<Definition> definitions;
 };
 
+// Renders PEG syntax that ParseGrammar reads back to an equivalent grammar.
+auto ToString(const Expression &expression) -> std::string;
+auto ToString(const Definition &definition) -> std::string;
 auto ToString(const Grammar &grammar) -> std::string;
 
 } // namespace ast

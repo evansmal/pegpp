@@ -1,0 +1,6 @@
+{
+  "name": "pegpp",
+  "version": 1.5e3,
+  "tags": ["peg", "parser", "c\u002b\u002b"],
+  "nested": {"empty": [], "ok": true, "missing": null, "neg": -0.25}
+}
