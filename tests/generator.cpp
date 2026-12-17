@@ -99,18 +99,6 @@ TEST_CASE("Invalid grammars are rejected when generating", "[Generate]")
             "Rule A is defined more than once");
     REQUIRE(error_of(Grammar(Definition(Identifier("A"), Optional(Identifier("B"))))) ==
             "Rule A refers to undefined rule B");
-    REQUIRE(error_of(Grammar(Definition(Identifier("A"),
-                                        Sequence(Identifier("A"), Literal("a"))))) ==
-            "Left recursion is not supported: A -> A");
-    REQUIRE(error_of(Grammar(Definition(Identifier("A"),
-                                        Alternative(Identifier("B"), Literal("a"))),
-                             Definition(Identifier("B"),
-                                        Sequence(Identifier("C"), Identifier("A"))),
-                             Definition(Identifier("C"), ZeroOrMore(Literal("c"))))) ==
-            "Left recursion is not supported: A -> B -> A");
-    REQUIRE(error_of(Grammar(Definition(Identifier("A"),
-                                        Sequence(Literal("a"), Identifier("A"))))) ==
-            "no error");
     REQUIRE(error_of(Grammar(Definition(Identifier("A"), Class({}, {Literal("ab")})))) ==
             "Expected a class member to be one character but found 'ab'");
 }

@@ -10,7 +10,7 @@ FetchContent_MakeAvailable(Catch2)
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 include(Catch)
 
-add_executable(unit ast.cpp combinator.cpp generator.cpp grammar.cpp helpers.cpp)
+add_executable(unit ast.cpp combinator.cpp generator.cpp grammar.cpp helpers.cpp left_recursion.cpp)
 target_link_libraries(unit PRIVATE Catch2::Catch2WithMain pegpp)
 target_compile_options(unit PRIVATE -Wall -Wextra)
 target_compile_definitions(unit PRIVATE PEGPP_EXAMPLES_DIR="${PROJECT_SOURCE_DIR}/examples")

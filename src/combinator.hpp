@@ -41,9 +41,24 @@ auto Not(const Parser &parser) -> Parser;
 // Matches any single character.
 auto Dot() -> Parser;
 
-// Wraps the nodes `parser` produces in a NonTerminal named `type`. Results are memoized
-// per input position, which makes a grammar built from definitions run in linear time.
-auto Definition(const Parser &parser, const std::string &type) -> Parser;
+// How a rule's results are cached per input position.
+enum class Memo
+{
+    // Cache every result. This packrat default keeps parsing linear in the input.
+    Packrat,
+    // Cache nothing. For the rules of a left-recursive cycle other than its leader:
+    // their results change while the leader grows.
+    None,
+    // For the leader of a left-recursive cycle. The rule's recursive call first fails;
+    // the rule is then parsed again, each time with its previous match as the answer to
+    // the recursive call, until the match stops getting longer. This "seed growing"
+    // turns `Sum <- Sum '-' Num / Num` into a left-nested tree.
+    GrowSeed,
+};
+
+// Wraps the nodes `parser` produces in a NonTerminal named `type`.
+auto Definition(const Parser &parser, const std::string &type, Memo memo = Memo::Packrat)
+    -> Parser;
 
 // Text for a character in error messages and grammar listings: printable characters
 // as is, others as escapes (\n, \t, \033, ...).

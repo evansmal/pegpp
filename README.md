@@ -36,9 +36,11 @@ $ echo -n '1+' | parser sum.peg
 - **Grammars are data.** Load a `.peg` file at runtime, or build a grammar in C++.
 - **Errors you can act on.** A failed parse reports the line, the column and what was
   expected there.
+- **Left recursion.** Write `Sum <- Sum '-' Num / Num` and `1-2-3` parses as
+  `(1-2)-3`, directly or through other rules.
 - **Linear time.** Packrat memoization keeps backtracking from going exponential.
-- **Checked before you parse.** Undefined rules, duplicate rules and left recursion are
-  reported up front, not as a crash halfway through an input.
+- **Checked before you parse.** Undefined and duplicate rules are reported up front,
+  not as a crash halfway through an input.
 - **Self-hosting.** [PEG's own grammar](examples/peg.peg), written in PEG, parses
   itself.
 
@@ -148,8 +150,13 @@ from `\0` to `\377`.
 
 The full PEG notation is supported and covered by tests. Current limitations:
 
-- **No left recursion.** A rule such as `Sum <- Sum '+' Number / Number` is rejected
-  with an error. Write it as repetition instead: `Sum <- Number ('+' Number)*`.
+- **Long left-recursive chains are slow.** Parsing time grows with the square of the
+  chain's length: 16,000 operators take about 15 seconds with `Sum <- Sum '-' Num / Num`
+  but 0.05 seconds with `Sum <- Num ('-' Num)*`. Use repetition where inputs can be
+  long.
+- **Some left recursion is rejected.** Rules that are left-recursive through each other
+  need one rule that is on every cycle among them; other grammars are rejected with an
+  error naming the rules.
 - **No semantic actions.** Parsing always produces a parse tree; walk the tree to build
   your own values.
 - **Recursive descent.** Very deeply nested input, such as many thousands of nested

@@ -3,7 +3,10 @@
 #include "box.hpp"
 #include "combinator.hpp"
 
+#include <algorithm>
 #include <functional>
+#include <iterator>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -281,7 +284,66 @@ void LeftCalls(const ast::Expression &expression,
                  { LeftCalls(child, nullable, calls); });
 }
 
-void CheckLeftRecursion(const ast::Grammar &grammar)
+using CallGraph = std::map<std::string, std::set<std::string>>;
+
+// Whether the rules in `nodes`, following only calls between them, contain a cycle.
+auto HasCycle(const std::vector<std::string> &nodes, const CallGraph &calls) -> bool
+{
+    const std::set<std::string> within(nodes.begin(), nodes.end());
+    std::set<std::string> active;
+    std::set<std::string> done;
+    const std::function<bool(const std::string &)> visit = [&](const std::string &rule)
+    {
+        active.insert(rule);
+        for (const auto &callee : calls.at(rule))
+        {
+            if (!within.contains(callee) || done.contains(callee))
+            {
+                continue;
+            }
+            if (active.contains(callee) || visit(callee))
+            {
+                return true;
+            }
+        }
+        active.erase(rule);
+        done.insert(rule);
+        return false;
+    };
+    for (const auto &rule : nodes)
+    {
+        if (!done.contains(rule) && visit(rule))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Rules reachable from `rule` through one or more calls.
+auto Reachable(const std::string &rule, const CallGraph &calls) -> std::set<std::string>
+{
+    std::set<std::string> seen;
+    std::vector<std::string> pending(calls.at(rule).begin(), calls.at(rule).end());
+    while (!pending.empty())
+    {
+        const std::string next = pending.back();
+        pending.pop_back();
+        if (seen.insert(next).second)
+        {
+            pending.insert(pending.end(), calls.at(next).begin(), calls.at(next).end());
+        }
+    }
+    return seen;
+}
+
+// Decides how each rule is memoized. A rule that can call itself without consuming
+// input is left-recursive. Each group of rules that are left-recursive through each
+// other gets one leader that grows its match (Memo::GrowSeed); the leader must be on
+// every cycle of the group, so that every recursive call is answered by its seed. The
+// rest of the group is not memoized. Throws ast::GrammarError for a group with no rule
+// on every cycle.
+auto ClassifyRules(const ast::Grammar &grammar) -> std::map<std::string, combinator::Memo>
 {
     std::map<std::string, bool> nullable;
     for (const auto &definition : grammar.definitions)
@@ -302,61 +364,72 @@ void CheckLeftRecursion(const ast::Grammar &grammar)
         }
     }
 
-    std::map<std::string, std::set<std::string>> calls;
+    CallGraph calls;
     for (const auto &definition : grammar.definitions)
     {
         LeftCalls(definition.expression, nullable, calls[definition.identifier.value]);
     }
-
-    enum class State
-    {
-        Unvisited,
-        Active,
-        Done,
-    };
-    std::map<std::string, State> state;
-    std::vector<std::string> path;
-    const std::function<void(const std::string &)> visit = [&](const std::string &rule)
-    {
-        state[rule] = State::Active;
-        path.push_back(rule);
-        for (const auto &callee : calls[rule])
-        {
-            if (state[callee] == State::Active)
-            {
-                std::string cycle;
-                bool in_cycle = false;
-                for (const auto &step : path)
-                {
-                    in_cycle = in_cycle || step == callee;
-                    if (in_cycle)
-                    {
-                        cycle += step + " -> ";
-                    }
-                }
-                throw ast::GrammarError("Left recursion is not supported: " + cycle +
-                                        callee);
-            }
-            if (state[callee] == State::Unvisited)
-            {
-                visit(callee);
-            }
-        }
-        path.pop_back();
-        state[rule] = State::Done;
-    };
+    std::map<std::string, std::set<std::string>> reachable;
     for (const auto &definition : grammar.definitions)
     {
-        if (state[definition.identifier.value] == State::Unvisited)
+        reachable[definition.identifier.value] =
+            Reachable(definition.identifier.value, calls);
+    }
+
+    std::map<std::string, combinator::Memo> memo;
+    for (const auto &definition : grammar.definitions)
+    {
+        const std::string &rule = definition.identifier.value;
+        if (memo.contains(rule) || !reachable[rule].contains(rule))
         {
-            visit(definition.identifier.value);
+            continue;
+        }
+        // The rules that are left-recursive through each other, in definition order.
+        std::vector<std::string> group;
+        for (const auto &other : grammar.definitions)
+        {
+            const std::string &name = other.identifier.value;
+            if (reachable[rule].contains(name) && reachable[name].contains(rule))
+            {
+                group.push_back(name);
+            }
+        }
+
+        std::optional<std::string> leader;
+        for (const auto &candidate : group)
+        {
+            std::vector<std::string> rest;
+            std::copy_if(group.begin(),
+                         group.end(),
+                         std::back_inserter(rest),
+                         [&](const std::string &name) { return name != candidate; });
+            if (!HasCycle(rest, calls))
+            {
+                leader = candidate;
+                break;
+            }
+        }
+        if (!leader)
+        {
+            std::string names;
+            for (const auto &name : group)
+            {
+                names += (names.empty() ? "" : ", ") + name;
+            }
+            throw ast::GrammarError("Left recursion through rules " + names +
+                                    " is not supported: no one rule is on every cycle");
+        }
+        for (const auto &name : group)
+        {
+            memo[name] = name == *leader ? combinator::Memo::GrowSeed
+                                         : combinator::Memo::None;
         }
     }
+    return memo;
 }
 
-} // namespace
-
-void Validate(const ast::Grammar &grammar)
+// Validate, returning how each left-recursive rule is memoized.
+auto Check(const ast::Grammar &grammar) -> std::map<std::string, combinator::Memo>
 {
     std::set<std::string> defined;
     for (const auto &definition : grammar.definitions)
@@ -371,12 +444,16 @@ void Validate(const ast::Grammar &grammar)
     {
         CheckReferences(definition.identifier.value, definition.expression, defined);
     }
-    CheckLeftRecursion(grammar);
+    return ClassifyRules(grammar);
 }
+
+} // namespace
+
+void Validate(const ast::Grammar &grammar) { Check(grammar); }
 
 auto Generate(const ast::Grammar &grammar) -> Collection
 {
-    Validate(grammar);
+    const auto memo = Check(grammar);
 
     Collection collection;
     auto &rules = collection.storage->rules;
@@ -387,8 +464,11 @@ auto Generate(const ast::Grammar &grammar) -> Collection
     for (const auto &definition : grammar.definitions)
     {
         const auto &name = definition.identifier.value;
-        rules.at(name) =
-            combinator::Definition(EmitExpression(definition.expression, rules), name);
+        const auto found = memo.find(name);
+        rules.at(name) = combinator::Definition(
+            EmitExpression(definition.expression, rules),
+            name,
+            found == memo.end() ? combinator::Memo::Packrat : found->second);
     }
     return collection;
 }
