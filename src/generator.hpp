@@ -41,8 +41,10 @@ class Collection
 };
 
 // Builds a parser for every rule of `grammar`. Each rule produces a NonTerminal named
-// after it. Throws ast::GrammarError for duplicate or undefined rules and for left
-// recursion, which a PEG parser cannot handle.
+// after it. Left recursion, direct or through other rules, produces left-nested trees:
+// `Sum <- Sum '-' Num / Num` parses 1-2-3 as ((1 - 2) - 3). Throws ast::GrammarError for
+// duplicate or undefined rules, and for left recursion where several cycles share no
+// rule, which is not supported.
 auto Generate(const ast::Grammar &grammar) -> Collection;
 
 // Checks `grammar` as Generate does, without building parsers.

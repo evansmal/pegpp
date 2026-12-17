@@ -39,3 +39,18 @@ auto UnwrapNonTerminal(const Node &node) -> NonTerminal
     }
     throw std::runtime_error("Failed to unwrap NonTerminal");
 }
+
+auto Compact(const Node &node) -> std::string
+{
+    if (const auto *terminal = std::get_if<Terminal>(&node))
+    {
+        return "\"" + terminal->value + "\"";
+    }
+    const auto &non_terminal = std::get<NonTerminal>(node);
+    std::string result = "(" + non_terminal.type;
+    for (const auto &child : non_terminal.children)
+    {
+        result += " " + Compact(child);
+    }
+    return result + ")";
+}

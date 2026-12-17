@@ -284,26 +284,66 @@ auto Dot() -> Parser
         });
 }
 
-auto Definition(const Parser &parser, const std::string &type) -> Parser
+auto Definition(const Parser &parser, const std::string &type, Memo memo) -> Parser
 {
     static std::atomic<std::size_t> next_id{0};
     const std::size_t id = next_id++;
-    return Parser(
-        [parser, type, id](Context &context, std::size_t position) -> std::optional<Match>
+    const auto apply = [parser, type](Context &context,
+                                      std::size_t position) -> std::optional<Match>
+    {
+        auto match = parser.Run(context, position);
+        if (match)
         {
-            const auto key = std::make_pair(id, position);
-            if (const auto found = context.memo.find(key); found != context.memo.end())
+            match = Match{{NonTerminal{type, std::move(match->nodes)}}, match->end};
+        }
+        return match;
+    };
+
+    switch (memo)
+    {
+    case Memo::None:
+        return Parser(apply);
+    case Memo::Packrat:
+        return Parser(
+            [apply, id](Context &context, std::size_t position) -> std::optional<Match>
             {
-                return found->second;
-            }
-            auto match = parser.Run(context, position);
-            if (match)
+                const auto key = std::make_pair(id, position);
+                if (const auto found = context.memo.find(key);
+                    found != context.memo.end())
+                {
+                    return found->second;
+                }
+                auto match = apply(context, position);
+                context.memo.emplace(key, match);
+                return match;
+            });
+    case Memo::GrowSeed:
+        return Parser(
+            [apply, id](Context &context, std::size_t position) -> std::optional<Match>
             {
-                match = Match{{NonTerminal{type, std::move(match->nodes)}}, match->end};
-            }
-            context.memo.emplace(key, match);
-            return match;
-        });
+                const auto key = std::make_pair(id, position);
+                // A finished result, or the seed while this rule is growing here.
+                if (const auto found = context.memo.find(key);
+                    found != context.memo.end())
+                {
+                    return found->second;
+                }
+                context.memo[key] = std::nullopt;
+                std::optional<std::size_t> best_end;
+                while (true)
+                {
+                    auto match = apply(context, position);
+                    if (!match || (best_end && match->end <= *best_end))
+                    {
+                        break;
+                    }
+                    best_end = match->end;
+                    context.memo[key] = std::move(match);
+                }
+                return context.memo[key];
+            });
+    }
+    throw std::invalid_argument("Unknown memo mode");
 }
 
 } // namespace combinator
